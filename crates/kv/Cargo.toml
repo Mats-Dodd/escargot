@@ -1,0 +1,12 @@
+[package]
+name = "kv"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
