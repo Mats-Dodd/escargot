@@ -108,15 +108,21 @@ fn unique_run_id() -> u128 {
         .unwrap_or_default()
 }
 
-/// Results of a single writer-count run.
+/// Latency and store metrics for one phase (writes or reads) of a run.
+struct PhaseStats {
+    wall: Duration,
+    latencies_us: Vec<u64>,
+    errors: usize,
+    metrics: MetricsSnapshot,
+}
+
+/// Results of a single writer-count run, split into write and read phases.
 struct Row {
     writers: usize,
     total_ops: usize,
     conflicts: usize,
-    errors: usize,
-    wall: Duration,
-    latencies_us: Vec<u64>,
-    metrics: MetricsSnapshot,
+    writes: PhaseStats,
+    reads: PhaseStats,
 }
 
 async fn run_one(
@@ -133,10 +139,11 @@ async fn run_one(
     let prefix = Path::from(format!("{}/run-{run_id}/writers-{writers}", config.prefix));
     let kv = make_kv(store, prefix);
 
-    let barrier = Arc::new(Barrier::new(writers));
     let value = Bytes::from(vec![0xAB_u8; config.value_size]);
     let ops = config.ops_per_writer;
 
+    // --- write phase: each writer fills its own disjoint key range ---
+    let barrier = Arc::new(Barrier::new(writers));
     let mut tasks = JoinSet::new();
     for writer in 0..writers {
         let kv = Arc::clone(&kv);
@@ -160,28 +167,84 @@ async fn run_one(
         });
     }
 
-    let wall_start = Instant::now();
-    let mut latencies_us = Vec::with_capacity(writers * ops);
+    let write_start = Instant::now();
+    let mut write_latencies = Vec::with_capacity(writers * ops);
     let mut conflicts = 0;
-    let mut errors = 0;
+    let mut write_errors = 0;
     while let Some(result) = tasks.join_next().await {
-        let (writer_latencies, writer_conflicts, writer_errors) =
-            result.context("writer task panicked")?;
-        latencies_us.extend(writer_latencies);
-        conflicts += writer_conflicts;
-        errors += writer_errors;
+        let (latencies, task_conflicts, task_errors) = result.context("writer task panicked")?;
+        write_latencies.extend(latencies);
+        conflicts += task_conflicts;
+        write_errors += task_errors;
     }
-    let wall = wall_start.elapsed();
+    let write_wall = write_start.elapsed();
+    let after_writes = metrics.snapshot();
+
+    // --- read phase: each writer reads back every key it wrote ---
+    let barrier = Arc::new(Barrier::new(writers));
+    let mut tasks = JoinSet::new();
+    for writer in 0..writers {
+        let kv = Arc::clone(&kv);
+        let barrier = Arc::clone(&barrier);
+        tasks.spawn(async move {
+            barrier.wait().await;
+            let mut latencies = Vec::with_capacity(ops);
+            let mut errors = 0_usize;
+            for i in 0..ops {
+                let key = format!("writer-{writer}/key-{i}");
+                let start = Instant::now();
+                match kv.get(&key).await {
+                    Ok(Some(_)) => latencies.push(elapsed_us(start)),
+                    // A miss is unexpected (we just wrote the key) but still a
+                    // completed read; count it as an error, not a sample.
+                    Ok(None) | Err(_) => errors += 1,
+                }
+            }
+            (latencies, errors)
+        });
+    }
+
+    let read_start = Instant::now();
+    let mut read_latencies = Vec::with_capacity(writers * ops);
+    let mut read_errors = 0;
+    while let Some(result) = tasks.join_next().await {
+        let (latencies, task_errors) = result.context("reader task panicked")?;
+        read_latencies.extend(latencies);
+        read_errors += task_errors;
+    }
+    let read_wall = read_start.elapsed();
+    let read_metrics = metrics_delta(metrics.snapshot(), after_writes);
 
     Ok(Row {
         writers,
         total_ops: writers * ops,
         conflicts,
-        errors,
-        wall,
-        latencies_us,
-        metrics: metrics.snapshot(),
+        writes: PhaseStats {
+            wall: write_wall,
+            latencies_us: write_latencies,
+            errors: write_errors,
+            metrics: after_writes,
+        },
+        reads: PhaseStats {
+            wall: read_wall,
+            latencies_us: read_latencies,
+            errors: read_errors,
+            metrics: read_metrics,
+        },
     })
+}
+
+/// Field-wise `end - start`, for attributing metrics to a single phase.
+fn metrics_delta(end: MetricsSnapshot, start: MetricsSnapshot) -> MetricsSnapshot {
+    MetricsSnapshot {
+        get_requests: end.get_requests.saturating_sub(start.get_requests),
+        put_requests: end.put_requests.saturating_sub(start.put_requests),
+        delete_requests: end.delete_requests.saturating_sub(start.delete_requests),
+        list_requests: end.list_requests.saturating_sub(start.list_requests),
+        cas_conflicts: end.cas_conflicts.saturating_sub(start.cas_conflicts),
+        bytes_up: end.bytes_up.saturating_sub(start.bytes_up),
+        bytes_down: end.bytes_down.saturating_sub(start.bytes_down),
+    }
 }
 
 fn elapsed_us(start: Instant) -> u64 {
@@ -221,14 +284,29 @@ fn throughput(ops: usize, wall: Duration) -> f64 {
     if secs > 0.0 { ops as f64 / secs } else { 0.0 }
 }
 
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "amplification ratio is human-facing only"
+)]
+fn ratio(numerator: u64, denominator: usize) -> f64 {
+    if denominator == 0 {
+        0.0
+    } else {
+        numerator as f64 / denominator as f64
+    }
+}
+
 fn print_report(config: &BenchConfig, rows: &[Row]) {
     println!();
     println!(
         "escargot bench  bucket={}  prefix={}  ops/writer={}  value={}B",
         config.bucket, config.prefix, config.ops_per_writer, config.value_size
     );
+
+    println!("\nWRITES");
     println!(
-        "{:>2}  {:>6}  {:>7}  {:>9}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>9}  {:>8}  {:>8}  {:>9}  {:>9}  {:>10}",
+        "{:>2}  {:>6}  {:>7}  {:>9}  {:>8}  {:>8}  {:>8}  {:>7}  {:>9}  {:>6}  {:>9}  {:>10}",
         "W",
         "ops",
         "wall(s)",
@@ -238,47 +316,71 @@ fn print_report(config: &BenchConfig, rows: &[Row]) {
         "p999ms",
         "maxms",
         "retries",
-        "conflicts",
-        "GET",
+        "conf",
         "PUT",
-        "up(MiB)",
-        "down(MiB)",
         "up/op(KiB)",
     );
-
     for row in rows {
-        let mut sorted = row.latencies_us.clone();
+        let mut sorted = row.writes.latencies_us.clone();
         sorted.sort_unstable();
-        let metrics = row.metrics;
-        let retries = metrics.put_requests.saturating_sub(as_u64(row.total_ops));
-        let up_per_op = metrics
-            .bytes_up
-            .checked_div(as_u64(row.total_ops))
-            .unwrap_or(0);
-
+        let m = row.writes.metrics;
+        let up_per_op = m.bytes_up.checked_div(as_u64(row.total_ops)).unwrap_or(0);
         println!(
-            "{:>2}  {:>6}  {:>7.2}  {:>9.1}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>9}  {:>8}  {:>8}  {:>9}  {:>9}  {:>10}",
+            "{:>2}  {:>6}  {:>7.2}  {:>9.1}  {:>8}  {:>8}  {:>8}  {:>7}  {:>9}  {:>6}  {:>9}  {:>10}",
             row.writers,
             row.total_ops,
-            row.wall.as_secs_f64(),
-            throughput(sorted.len(), row.wall),
+            row.writes.wall.as_secs_f64(),
+            throughput(sorted.len(), row.writes.wall),
             fmt_ms(quantile(&sorted, 50, 100)),
             fmt_ms(quantile(&sorted, 99, 100)),
             fmt_ms(quantile(&sorted, 999, 1000)),
             fmt_ms(sorted.last().copied().unwrap_or(0)),
-            retries,
+            m.cas_conflicts,
             row.conflicts,
-            metrics.get_requests,
-            metrics.put_requests,
-            fmt_mib(metrics.bytes_up),
-            fmt_mib(metrics.bytes_down),
+            m.put_requests,
             fmt_kib(up_per_op),
         );
     }
 
-    let failures: usize = rows.iter().map(|row| row.errors).sum();
-    if failures > 0 {
-        println!("\nwarning: {failures} operation(s) failed with a non-conflict error");
+    println!("\nREADS (read-back of every written key)");
+    println!(
+        "{:>2}  {:>6}  {:>7}  {:>9}  {:>8}  {:>8}  {:>8}  {:>7}  {:>9}  {:>11}  {:>9}",
+        "W",
+        "reads",
+        "wall(s)",
+        "reads/s",
+        "p50ms",
+        "p99ms",
+        "p999ms",
+        "maxms",
+        "GET",
+        "GET/read",
+        "down(MiB)",
+    );
+    for row in rows {
+        let mut sorted = row.reads.latencies_us.clone();
+        sorted.sort_unstable();
+        let m = row.reads.metrics;
+        println!(
+            "{:>2}  {:>6}  {:>7.2}  {:>9.1}  {:>8}  {:>8}  {:>8}  {:>7}  {:>9}  {:>11.1}  {:>9}",
+            row.writers,
+            row.total_ops,
+            row.reads.wall.as_secs_f64(),
+            throughput(sorted.len(), row.reads.wall),
+            fmt_ms(quantile(&sorted, 50, 100)),
+            fmt_ms(quantile(&sorted, 99, 100)),
+            fmt_ms(quantile(&sorted, 999, 1000)),
+            fmt_ms(sorted.last().copied().unwrap_or(0)),
+            m.get_requests,
+            ratio(m.get_requests, row.total_ops),
+            fmt_mib(m.bytes_down),
+        );
+    }
+
+    let write_failures: usize = rows.iter().map(|row| row.writes.errors).sum();
+    let read_failures: usize = rows.iter().map(|row| row.reads.errors).sum();
+    if write_failures > 0 || read_failures > 0 {
+        println!("\nwarning: {write_failures} write error(s), {read_failures} read miss/error(s)");
     }
     println!();
 }

@@ -16,8 +16,9 @@ use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_storage::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result, path::Path,
+    CopyOptions, Error as StoreError, GetOptions, GetResult, ListResult, MultipartUpload,
+    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    Result, path::Path,
 };
 
 /// Saturating `usize -> u64`, infallible on every target we build for.
@@ -32,6 +33,7 @@ pub struct Metrics {
     put_requests: AtomicU64,
     delete_requests: AtomicU64,
     list_requests: AtomicU64,
+    cas_conflicts: AtomicU64,
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
 }
@@ -47,6 +49,8 @@ pub struct MetricsSnapshot {
     pub delete_requests: u64,
     /// Number of LIST operations issued.
     pub list_requests: u64,
+    /// Conditional PUTs rejected with `412 Precondition Failed` (lost CAS races).
+    pub cas_conflicts: u64,
     /// Bytes uploaded in PUT payloads.
     pub bytes_up: u64,
     /// Bytes downloaded in GET responses.
@@ -61,6 +65,7 @@ impl Metrics {
             put_requests: self.put_requests.load(Ordering::Relaxed),
             delete_requests: self.delete_requests.load(Ordering::Relaxed),
             list_requests: self.list_requests.load(Ordering::Relaxed),
+            cas_conflicts: self.cas_conflicts.load(Ordering::Relaxed),
             bytes_up: self.bytes_up.load(Ordering::Relaxed),
             bytes_down: self.bytes_down.load(Ordering::Relaxed),
         }
@@ -107,7 +112,14 @@ impl ObjectStore for MeteredStore {
         self.metrics
             .bytes_up
             .fetch_add(as_u64(payload.content_length()), Ordering::Relaxed);
-        self.inner.put_opts(location, payload, opts).await
+        let result = self.inner.put_opts(location, payload, opts).await;
+        if matches!(
+            result,
+            Err(StoreError::Precondition { .. } | StoreError::AlreadyExists { .. })
+        ) {
+            self.metrics.cas_conflicts.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 
     async fn put_multipart_opts(
