@@ -1,8 +1,9 @@
-//! A [`Kv`] implementation that keeps every entry in a single manifest object.
+//! Step 1: the entire store lives in one manifest object, mutated under CAS.
 //!
-//! Reads load the whole manifest; writes read-modify-write it under a
-//! compare-and-swap (`If-Match`) guard, so concurrent writers can't clobber
-//! each other.
+//! Every write read-modify-writes the whole manifest behind an `If-Match`
+//! guard. It is correct and contention-safe, but each write rewrites the
+//! entire dataset and every writer races on the same object — the two walls
+//! the rest of the walkthrough tears down.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -11,12 +12,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use kv::{Kv, KvError};
 use object_storage::{
-    Error as StoreError, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, memory::InMemory,
-    path::Path,
+    Error as StoreError, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path,
 };
 use serde::{Deserialize, Serialize};
 
-/// How many times to retry a read-modify-write before giving up with a conflict.
+/// Retries for a lost compare-and-swap before reporting a conflict.
 const MAX_RETRIES: usize = 16;
 
 /// The stored manifest: a sorted map of key to raw value bytes.
@@ -26,13 +26,15 @@ struct Manifest {
 }
 
 /// A key/value store whose entire contents live in one manifest object.
-struct SingleManifestKv {
+#[derive(Debug)]
+pub(crate) struct SingleManifestKv {
     store: Arc<dyn ObjectStore>,
     location: Path,
 }
 
 impl SingleManifestKv {
-    fn new(store: Arc<dyn ObjectStore>, location: Path) -> Self {
+    /// Creates a store backed by the manifest object at `location`.
+    pub(crate) fn new(store: Arc<dyn ObjectStore>, location: Path) -> Self {
         Self { store, location }
     }
 
@@ -119,31 +121,4 @@ impl Kv for SingleManifestKv {
             .cloned()
             .collect())
     }
-}
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let kv: Box<dyn Kv> = Box::new(SingleManifestKv::new(
-        store,
-        Path::from("manifests/single.json"),
-    ));
-
-    kv.put("users/ada", Bytes::from_static(b"Ada Lovelace"))
-        .await?;
-    kv.put("users/alan", Bytes::from_static(b"Alan Turing"))
-        .await?;
-
-    let ada = kv.get("users/ada").await?;
-    println!(
-        "users/ada = {:?}",
-        ada.as_deref().map(String::from_utf8_lossy)
-    );
-
-    println!("keys under users/: {:?}", kv.list("users/").await?);
-
-    kv.delete("users/alan").await?;
-    println!("after delete: {:?}", kv.list("users/").await?);
-
-    Ok(())
 }

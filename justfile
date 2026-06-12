@@ -20,3 +20,7 @@ doctest:
     cargo test --workspace --doc
 
 ci: check test doctest
+
+# Run a walkthrough step's benchmark against real S3 (requires BENCH_BUCKET + AWS creds).
+bench step="step_01":
+    cargo run -p walkthrough --example {{step}} --release

@@ -1,1 +1,10 @@
 /target
+
+# Local environment / secrets
+.env
+
+# Terraform local state
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/.terraform.lock.hcl

@@ -6,17 +6,5 @@ edition.workspace = true
 [dependencies]
 object_store = { workspace = true }
 
-[dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-serde = { workspace = true }
-serde_json = { workspace = true }
-kv = { workspace = true }
-bytes = { workspace = true }
-async-trait = { workspace = true }
-
-[[example]]
-name = "single_manifest"
-path = "../../examples/single_manifest.rs"
-
 [lints]
 workspace = true
